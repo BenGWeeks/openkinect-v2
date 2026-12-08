@@ -33,6 +33,27 @@ openkinect-v2 zoom
 - **Direct V4L2 output** - no CPU-heavy conversions
 - **Automatic service** - starts on boot
 - **Works everywhere** - Zoom, Teams, Chrome, Firefox, OBS
+- **Correct colour range** - writes limited-range BT.601 YU12 (Y 16-235), which is what browsers expect, so bright areas don't clip to white
+- **Runtime exposure control** - adjust exposure without restarting the service (see below)
+
+### Exposure control
+
+`kinect2v4l2` creates `/run/kinect-webcam/exposure` (world-writable, starts at `0`). About once a second it checks the file and, when it changes, applies the value as auto-exposure compensation (range `-2.0` to `2.0`, clamped). Useful in a dark room where a phone screen held up to the camera (e.g. to scan a QR code) looks pure white:
+
+```bash
+echo -1.5 > /run/kinect-webcam/exposure   # darken (underexpose)
+echo 0 > /run/kinect-webcam/exposure      # restore the default
+```
+
+Each change is logged to the service journal. Invalid content is ignored, and the file is recreated if deleted.
+
+### Conversion test
+
+The colour conversion lives in `camera/yuv_convert.h` and has a standalone check (no Kinect or libfreenect2 needed):
+
+```bash
+g++ -O2 -std=c++17 camera/test_yuv_convert.cpp -o /tmp/test_yuv_convert && /tmp/test_yuv_convert
+```
 
 ## 🎙️ Audio Features
 
