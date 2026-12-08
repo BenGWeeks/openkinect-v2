@@ -21,8 +21,8 @@
 #include "yuv_convert.h"
 #include "exposure_parse.h"
 
-bool stop = false;
-void sighandler(int) { stop = true; }
+volatile sig_atomic_t stop = 0;
+void sighandler(int) { stop = 1; }
 
 // Runtime exposure control: write a number in [-2, 2] to this file and the
 // next frame-loop check (about once a second) passes it to
@@ -108,6 +108,7 @@ static bool readExposureFile(float& out) {
 
 static bool sameFileState(const struct stat& a, const struct stat& b) {
     return a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec &&
            a.st_size == b.st_size && a.st_ino == b.st_ino;
 }
 
@@ -183,6 +184,7 @@ int main(int argc, char *argv[]) {
     std::cout << "Press Ctrl+C to stop" << std::endl;
 
     signal(SIGINT, sighandler);
+    signal(SIGTERM, sighandler);  // systemd stops the service with SIGTERM
 
     // Exposure control file (see kExposureFile). Failure here is non-fatal.
     float current_exposure = 0.0f;
