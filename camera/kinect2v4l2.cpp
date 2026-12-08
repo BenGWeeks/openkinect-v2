@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <sys/stat.h>
+#include <grp.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -18,49 +19,96 @@
 #include <chrono>
 #include <algorithm>
 #include "yuv_convert.h"
+#include "exposure_parse.h"
 
 bool stop = false;
 void sighandler(int) { stop = true; }
 
-// Runtime exposure control: write a float in [-2, 2] to this file and the
+// Runtime exposure control: write a number in [-2, 2] to this file and the
 // next frame-loop check (about once a second) passes it to
 // setColorAutoExposure. Negative darkens (e.g. phone screens for QR codes).
+// The file is root:<group> 0660; the group comes from KINECT_EXPOSURE_GROUP
+// (default "video"), so add whoever needs to adjust exposure to it.
 static const char* kControlDir = "/run/kinect-webcam";
 static const char* kExposureFile = "/run/kinect-webcam/exposure";
 
-// Write `value` to the exposure file (creating it, mode 0666). Returns false on error.
-static bool writeExposureFile(float value) {
-    int efd = open(kExposureFile, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+// Ensure kControlDir is a real directory, owned by root and not writable by
+// group/other (creating it 0755 if missing). Logs one line and returns false
+// if it can't be made safe.
+static bool ensureControlDir() {
+    struct stat st;
+    if (lstat(kControlDir, &st) < 0) {
+        if (errno != ENOENT) {
+            std::cerr << "Exposure control disabled: lstat " << kControlDir << ": " << strerror(errno) << std::endl;
+            return false;
+        }
+        if (mkdir(kControlDir, 0755) < 0 && errno != EEXIST) {
+            std::cerr << "Exposure control disabled: mkdir " << kControlDir << ": " << strerror(errno) << std::endl;
+            return false;
+        }
+        if (lstat(kControlDir, &st) < 0) {
+            std::cerr << "Exposure control disabled: lstat " << kControlDir << ": " << strerror(errno) << std::endl;
+            return false;
+        }
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        std::cerr << "Exposure control disabled: " << kControlDir
+                  << " is not a root-owned directory without group/other write" << std::endl;
+        return false;
+    }
+    // umask may have stripped bits from a freshly made directory; others need to traverse it.
+    if ((st.st_mode & 07777) != 0755 && chmod(kControlDir, 0755) < 0) {
+        std::cerr << "Exposure control disabled: chmod " << kControlDir << ": " << strerror(errno) << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// A safe control file is a regular file owned by root with a single link.
+static bool safeExposureFile(const struct stat& st) {
+    return S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_nlink == 1;
+}
+
+// (Re)create the exposure file as root:<gid> 0660 holding `value`.
+// Returns false (with errno set where possible) on any failure.
+static bool createExposureFile(float value, gid_t gid) {
+    if (unlink(kExposureFile) < 0 && errno != ENOENT) return false;
+    int efd = open(kExposureFile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (efd < 0) return false;
-    fchmod(efd, 0666);  // umask would otherwise strip group/other write
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%g\n", value);
-    bool ok = write(efd, buf, n) == n;
+    struct stat st;
+    bool ok = fstat(efd, &st) == 0 && safeExposureFile(st) &&
+              fchown(efd, 0, gid) == 0 && fchmod(efd, 0660) == 0;
+    if (ok) {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "%g\n", value);
+        ok = write(efd, buf, n) == n;
+    }
+    int saved = errno;
     close(efd);
+    errno = saved;
     return ok;
 }
 
-// Parse a float from the exposure file. Returns false if unreadable/invalid.
+// Read and parse the exposure file. Returns false if unsafe, unreadable or invalid.
 static bool readExposureFile(float& out) {
-    int efd = open(kExposureFile, O_RDONLY);
+    int efd = open(kExposureFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (efd < 0) return false;
+    struct stat st;
+    if (fstat(efd, &st) < 0 || !safeExposureFile(st)) {
+        close(efd);
+        return false;
+    }
     char buf[64];
     ssize_t n = read(efd, buf, sizeof(buf) - 1);
     close(efd);
     if (n <= 0) return false;
     buf[n] = '\0';
-    char* end = nullptr;
-    errno = 0;
-    float v = strtof(buf, &end);
-    if (end == buf || errno != 0 || !std::isfinite(v)) return false;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return false;
-    out = v;
-    return true;
+    return parseExposureValue(buf, out);
 }
 
-static bool sameMtime(const struct stat& a, const struct stat& b) {
-    return a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+static bool sameFileState(const struct stat& a, const struct stat& b) {
+    return a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_size == b.st_size && a.st_ino == b.st_ino;
 }
 
 int main(int argc, char *argv[]) {
@@ -138,21 +186,26 @@ int main(int argc, char *argv[]) {
 
     // Exposure control file (see kExposureFile). Failure here is non-fatal.
     float current_exposure = 0.0f;
-    bool exposure_ctl = true;
+    bool exposure_ctl = false;
+    gid_t exposure_gid = 0;
     struct stat exposure_st;
     memset(&exposure_st, 0, sizeof(exposure_st));
-    if (mkdir(kControlDir, 0755) < 0 && errno != EEXIST) {
-        std::cerr << "Exposure control disabled: cannot create " << kControlDir
-                  << ": " << strerror(errno) << std::endl;
-        exposure_ctl = false;
-    } else {
-        chmod(kControlDir, 0755);
-        if (!writeExposureFile(0.0f) || stat(kExposureFile, &exposure_st) < 0) {
-            std::cerr << "Exposure control disabled: cannot write " << kExposureFile
-                      << ": " << strerror(errno) << std::endl;
-            exposure_ctl = false;
-        } else {
-            std::cout << "Exposure control: echo <-2..2> > " << kExposureFile << std::endl;
+    {
+        const char* group = getenv("KINECT_EXPOSURE_GROUP");
+        if (!group || !*group) group = "video";
+        struct group* gr = getgrnam(group);
+        if (!gr) {
+            std::cerr << "Exposure control disabled: unknown group " << group << std::endl;
+        } else if (ensureControlDir()) {
+            exposure_gid = gr->gr_gid;
+            if (!createExposureFile(0.0f, exposure_gid) || lstat(kExposureFile, &exposure_st) < 0) {
+                std::cerr << "Exposure control disabled: cannot create " << kExposureFile
+                          << ": " << strerror(errno) << std::endl;
+            } else {
+                exposure_ctl = true;
+                std::cout << "Exposure control: echo <-2..2> > " << kExposureFile
+                          << " (group " << group << ")" << std::endl;
+            }
         }
     }
     bool exposure_invalid_logged = false;
@@ -184,18 +237,21 @@ int main(int argc, char *argv[]) {
         if (exposure_ctl && std::chrono::steady_clock::now() >= next_exposure_check) {
             next_exposure_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             struct stat st;
-            if (stat(kExposureFile, &st) < 0) {
-                // Deleted: recreate it holding the value currently in effect.
-                mkdir(kControlDir, 0755);
-                if (writeExposureFile(current_exposure) && stat(kExposureFile, &st) == 0) {
-                    exposure_st = st;
-                    std::cout << "Exposure file was missing, recreated" << std::endl;
+            if (lstat(kExposureFile, &st) < 0) {
+                if (errno == ENOENT) {
+                    // Deleted: recreate it holding the value currently in effect.
+                    if (!ensureControlDir()) {
+                        exposure_ctl = false;
+                    } else if (createExposureFile(current_exposure, exposure_gid) &&
+                               lstat(kExposureFile, &st) == 0) {
+                        exposure_st = st;
+                        std::cout << "Exposure file was missing, recreated" << std::endl;
+                    }
                 }
-            } else if (!sameMtime(st, exposure_st)) {
+            } else if (!sameFileState(st, exposure_st)) {
                 exposure_st = st;
                 float value;
                 if (readExposureFile(value)) {
-                    value = std::min(2.0f, std::max(-2.0f, value));
                     dev->setColorAutoExposure(value);
                     current_exposure = value;
                     exposure_invalid_logged = false;

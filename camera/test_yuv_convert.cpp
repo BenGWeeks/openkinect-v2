@@ -1,7 +1,9 @@
-// Standalone check of the BGRX -> limited-range BT.601 YU12 conversion.
+// Standalone checks of the BGRX -> limited-range BT.601 YU12 conversion
+// and the exposure control file parser.
 // No libfreenect2 needed:
 //   g++ -O2 -std=c++17 camera/test_yuv_convert.cpp -o /tmp/test_yuv_convert && /tmp/test_yuv_convert
 #include "yuv_convert.h"
+#include "exposure_parse.h"
 
 #include <cstdio>
 #include <vector>
@@ -58,6 +60,29 @@ int main() {
         expect("2x2 avg U", yuv[4], 109);
         expect("2x2 avg V", yuv[5], 184);
         std::printf("2x2 red/black block -> U=%d V=%d\n", yuv[4], yuv[5]);
+    }
+
+    // Exposure file parsing: clamp to [-2, 2], reject NaN/inf/junk/empty.
+    {
+        struct { const char* text; bool ok; float want; } cases[] = {
+            {"0\n", true, 0.0f},      {"-1.5\n", true, -1.5f}, {"  1.25  ", true, 1.25f},
+            {"5", true, 2.0f},         {"-9", true, -2.0f},      {"1e50", true, 2.0f},
+            {"-1e500", true, -2.0f},   {"nan", false, 0},        {"inf", false, 0},
+            {"abc", false, 0},         {"1.5x", false, 0},       {"", false, 0},
+            {"\n", false, 0},
+        };
+        int parsed = 0;
+        for (const auto& c : cases) {
+            float v = 99.0f;
+            bool ok = parseExposureValue(c.text, v);
+            expect(c.text, ok, c.ok);
+            if (ok && c.ok && v != c.want) {
+                std::printf("FAIL parse \"%s\": got %g, want %g\n", c.text, v, c.want);
+                failures++;
+            }
+            parsed++;
+        }
+        std::printf("exposure parser: %d cases checked\n", parsed);
     }
 
     if (failures) {

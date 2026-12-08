@@ -38,18 +38,25 @@ openkinect-v2 zoom
 
 ### Exposure control
 
-`kinect2v4l2` creates `/run/kinect-webcam/exposure` (world-writable, starts at `0`). About once a second it checks the file and, when it changes, applies the value as auto-exposure compensation (range `-2.0` to `2.0`, clamped). Useful in a dark room where a phone screen held up to the camera (e.g. to scan a QR code) looks pure white:
+`kinect2v4l2` creates `/run/kinect-webcam/exposure`, owned `root:video` with mode `0660`, so members of the `video` group can write it. Set `KINECT_EXPOSURE_GROUP` in the service environment to use a different group. About once a second it checks the file and, when it changes, applies the value as auto-exposure compensation (range `-2.0` to `2.0`, clamped). Useful in a dark room where a phone screen held up to the camera (e.g. to scan a QR code) looks pure white:
 
 ```bash
 echo -1.5 > /run/kinect-webcam/exposure   # darken (underexpose)
 echo 0 > /run/kinect-webcam/exposure      # restore the default
 ```
 
-Each change is logged to the service journal. Invalid content is ignored, and the file is recreated if deleted.
+Each change is logged to the service journal. Values outside the range (even huge ones like `1e50`) are clamped. Anything that isn't a number, including `nan`, is ignored. If the file is deleted it is recreated.
+
+The value is **not persistent**: it resets to `0` whenever the service restarts.
+
+For safety, exposure control turns itself off (with one log line) if `/run/kinect-webcam` isn't a root-owned directory that only root can write to.
+
+> **Note:** the prebuilt `camera/kinect2v4l2` binary in this repo predates this feature. Rebuild it from `camera/` before deploying:
+> `g++ -O2 -std=c++17 kinect2v4l2.cpp -I/usr/local/include -L/usr/local/lib -lfreenect2 -o kinect2v4l2`
 
 ### Conversion test
 
-The colour conversion lives in `camera/yuv_convert.h` and has a standalone check (no Kinect or libfreenect2 needed):
+The colour conversion (`camera/yuv_convert.h`) and the exposure-file parser (`camera/exposure_parse.h`) have a standalone check (no Kinect or libfreenect2 needed):
 
 ```bash
 g++ -O2 -std=c++17 camera/test_yuv_convert.cpp -o /tmp/test_yuv_convert && /tmp/test_yuv_convert
