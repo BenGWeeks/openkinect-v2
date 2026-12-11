@@ -35,6 +35,32 @@ openkinect-v2 zoom
 - **Works everywhere** - Zoom, Teams, Chrome, Firefox, OBS
 - **Correct colour range** - writes limited-range BT.601 YU12 (Y 16-235), which is what browsers expect, so bright areas don't clip to white
 - **Runtime exposure control** - adjust exposure without restarting the service (see below)
+- **Optional IR camera** - a second device with the 512x424 infrared image, e.g. for [Howdy](https://github.com/boltgolt/howdy) face login (see below)
+- **On demand** - the Kinect only streams while an app is using one of the cameras (see below)
+
+### IR camera and on-demand streaming
+
+Give `kinect2v4l2` a second device to also publish the infrared stream there, as greyscale YU12 at 512x424:
+
+```bash
+kinect2v4l2 /dev/video10 /dev/video11   # colour, IR
+```
+
+The IR image needs the depth pipeline, which runs on the GPU through OpenCL when libfreenect2 was built with it (otherwise on the CPU). The infrared image works in the dark, so it suits face recognition: point Howdy's `device_path` at the IR device.
+
+The Kinect is started only while an app is streaming from one of the devices, and only the streams that are in use (colour, IR or both). It stops 5 seconds after the last app leaves, so the Kinect sits idle the rest of the time. This needs v4l2loopback 0.12 or newer with `exclusive_caps=1`, for example:
+
+```bash
+# /etc/modprobe.d/v4l2loopback.conf
+options v4l2loopback devices=2 video_nr=10,11 card_label="Kinect v2 Color,Kinect v2 IR" exclusive_caps=1,1
+```
+
+Environment variables:
+
+- `KINECT_IDLE_GRACE` - seconds to keep streaming after the last app leaves (default `5`)
+- `KINECT_ALWAYS_ON=1` - stream all the time, as older versions did
+
+With an older v4l2loopback that doesn't report app usage, it logs a message and streams all the time.
 
 ### Exposure control
 
