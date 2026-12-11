@@ -18,8 +18,48 @@
 #include <cmath>
 #include <chrono>
 #include <algorithm>
+#include <vector>
+#include <poll.h>
 #include "yuv_convert.h"
 #include "exposure_parse.h"
+
+// IR frames are 512x424 floats in [0, 65535]. sqrt() maps that onto 0..256
+// and lifts the dark range, which gives a usable greyscale image (Howdy).
+static void convertIRtoYUV420(const float* ir, uint8_t* yuv, int width, int height) {
+    uint8_t* y = yuv;
+    for (int i = 0; i < width * height; i++) {
+        float v = ir[i] > 0.0f ? std::sqrt(ir[i]) : 0.0f;
+        if (v > 255.0f) v = 255.0f;
+        y[i] = (uint8_t)(16 + (int)(v * 219.0f / 255.0f));
+    }
+    memset(yuv + width * height, 128, width * height / 2);  // neutral chroma
+}
+
+static int openLoopback(const std::string& path, int w, int h) {
+    int fd = open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::cerr << "Failed to open " << path << std::endl;
+        return -1;
+    }
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    fmt.fmt.pix.width = w;
+    fmt.fmt.pix.height = h;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
+    fmt.fmt.pix.sizeimage = w * h * 3 / 2;
+    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    // Declare what we actually write: limited-range BT.601 (see yuv_convert.h)
+    fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
+    fmt.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_601;
+    fmt.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+    if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        std::cerr << "Failed to set format on " << path << std::endl;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 volatile sig_atomic_t stop = 0;
 void sighandler(int) { stop = 1; }
@@ -112,76 +152,95 @@ static bool sameFileState(const struct stat& a, const struct stat& b) {
            a.st_size == b.st_size && a.st_ino == b.st_ino;
 }
 
+// v4l2loopback (>= 0.13) queues this private event on STREAMON/STREAMOFF of a
+// capture client; count is 1 while at least one reader is streaming.
+#define V4L2_EVENT_PRI_CLIENT_USAGE (V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1)
+struct v4l2_event_client_usage { __u32 count; };
+
+static bool subscribeUsage(int fd) {
+    struct v4l2_event_subscription sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.type = V4L2_EVENT_PRI_CLIENT_USAGE;
+    // Also queue the current count now, in case a reader is already
+    // streaming (e.g. after a service restart).
+    sub.flags = V4L2_EVENT_SUB_FL_SEND_INITIAL;
+    return ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0;
+}
+
+// Drain pending usage events on fd; update `active` with the latest count.
+// Only call after poll() reported POLLPRI: the fd is blocking, so DQEVENT on
+// an empty queue would wait. ev.pending says how many are still queued.
+static void drainUsage(int fd, bool& active) {
+    struct v4l2_event ev;
+    do {
+        memset(&ev, 0, sizeof(ev));
+        if (ioctl(fd, VIDIOC_DQEVENT, &ev) < 0) return;
+        if (ev.type == V4L2_EVENT_PRI_CLIENT_USAGE)
+            active = ((struct v4l2_event_client_usage*)&ev.u)->count > 0;
+    } while (ev.pending > 0);
+}
+
+static void writeBlack(int fd, int w, int h) {
+    std::vector<uint8_t> buf(w * h * 3 / 2);
+    memset(buf.data(), 16, w * h);
+    memset(buf.data() + w * h, 128, w * h / 2);
+    if (write(fd, buf.data(), buf.size()) < 0)
+        std::cerr << "Failed to write placeholder frame" << std::endl;
+}
+
 int main(int argc, char *argv[]) {
-    std::string device_path = "/dev/video2";
-    if (argc > 1) device_path = argv[1];
+    // Usage: kinect2v4l2 [color_device] [ir_device]
+    // The Kinect only streams while a reader is streaming from one of the
+    // devices (on-demand); KINECT_IDLE_GRACE seconds after the last reader
+    // leaves it stops again. Set KINECT_ALWAYS_ON=1 to stream continuously.
+    std::string device_path = argc > 1 ? argv[1] : "/dev/video2";
+    std::string ir_path = argc > 2 ? argv[2] : "";
+    const bool always_on = getenv("KINECT_ALWAYS_ON") && atoi(getenv("KINECT_ALWAYS_ON")) == 1;
+    int grace_s = getenv("KINECT_IDLE_GRACE") ? atoi(getenv("KINECT_IDLE_GRACE")) : 5;
+    if (grace_s < 0) grace_s = 0;
 
-    // Open V4L2 device
-    int fd = open(device_path.c_str(), O_RDWR);
-    if (fd < 0) {
-        std::cerr << "Failed to open " << device_path << std::endl;
-        return 1;
+    int fd = openLoopback(device_path, 1920, 1080);
+    if (fd < 0) return 1;
+    int ir_fd = -1;
+    if (!ir_path.empty()) {
+        ir_fd = openLoopback(ir_path, 512, 424);
+        if (ir_fd < 0) { close(fd); return 1; }
+    }
+    // A first frame makes the devices show up as capture devices
+    // (exclusive_caps=1) so readers can open them while the Kinect is off.
+    writeBlack(fd, 1920, 1080);
+    if (ir_fd >= 0) writeBlack(ir_fd, 512, 424);
+
+    bool on_demand = !always_on;
+    if (on_demand && (!subscribeUsage(fd) || (ir_fd >= 0 && !subscribeUsage(ir_fd)))) {
+        std::cerr << "v4l2loopback client-usage events unavailable, streaming continuously" << std::endl;
+        on_demand = false;
     }
 
-    // Set format
-    struct v4l2_format fmt;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    fmt.fmt.pix.width = 1920;
-    fmt.fmt.pix.height = 1080;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
-    fmt.fmt.pix.sizeimage = 1920 * 1080 * 3 / 2;
-    fmt.fmt.pix.field = V4L2_FIELD_NONE;
-    // Declare what we actually write: limited-range BT.601 (see yuv_convert.h)
-    fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
-    fmt.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_601;
-    fmt.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
-
-    if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-        std::cerr << "Failed to set format" << std::endl;
-        close(fd);
-        return 1;
-    }
-
-    // Initialize Kinect
     libfreenect2::Freenect2 freenect2;
-    libfreenect2::Freenect2Device *dev = nullptr;
-    libfreenect2::PacketPipeline *pipeline = nullptr;
-
     if (freenect2.enumerateDevices() == 0) {
         std::cerr << "No Kinect device found!" << std::endl;
-        close(fd);
         return 1;
     }
-
     std::string serial = freenect2.getDefaultDeviceSerialNumber();
-    
-    // Try different pipelines for better performance
-    pipeline = new libfreenect2::CpuPacketPipeline();
-    
-    dev = freenect2.openDevice(serial, pipeline);
+    // IR needs the depth pipeline: run it on the GPU via OpenCL when
+    // libfreenect2 was built with it, otherwise fall back to the CPU.
+    libfreenect2::PacketPipeline *pipeline = nullptr;
+#ifdef LIBFREENECT2_WITH_OPENCL_SUPPORT
+    if (ir_fd >= 0) pipeline = new libfreenect2::OpenCLPacketPipeline();
+#endif
+    if (!pipeline) pipeline = new libfreenect2::CpuPacketPipeline();
+    libfreenect2::Freenect2Device *dev = freenect2.openDevice(serial, pipeline);
     if (!dev) {
         std::cerr << "Failed to open Kinect device!" << std::endl;
-        close(fd);
         return 1;
     }
 
-    // Setup listener for color only
-    libfreenect2::SyncMultiFrameListener listener(libfreenect2::Frame::Color);
+    libfreenect2::SyncMultiFrameListener color_listener(libfreenect2::Frame::Color);
+    libfreenect2::SyncMultiFrameListener ir_listener(libfreenect2::Frame::Ir | libfreenect2::Frame::Depth);
+    dev->setColorFrameListener(&color_listener);
+    if (ir_fd >= 0) dev->setIrAndDepthFrameListener(&ir_listener);
     libfreenect2::FrameMap frames;
-    dev->setColorFrameListener(&listener);
-
-    // Start device
-    if (!dev->startStreams(true, false)) {  // RGB only, no depth
-        std::cerr << "Failed to start streams!" << std::endl;
-        dev->close();
-        close(fd);
-        return 1;
-    }
-
-    std::cout << "Kinect started, streaming to " << device_path << std::endl;
-    std::cout << "No window needed - direct streaming!" << std::endl;
-    std::cout << "Press Ctrl+C to stop" << std::endl;
 
     signal(SIGINT, sighandler);
     signal(SIGTERM, sighandler);  // systemd stops the service with SIGTERM
@@ -213,27 +272,69 @@ int main(int argc, char *argv[]) {
     bool exposure_invalid_logged = false;
     auto next_exposure_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 
-    // Allocate YUV buffer
-    size_t yuv_size = 1920 * 1080 * 3 / 2;
-    uint8_t *yuv_buffer = new uint8_t[yuv_size];
+    std::vector<uint8_t> yuv(1920 * 1080 * 3 / 2), ir_yuv(512 * 424 * 3 / 2);
+
+    bool want_color = !on_demand, want_ir = !on_demand && ir_fd >= 0;
+    bool run_color = false, run_ir = false;   // what the Kinect is streaming
+    auto color_last_used = std::chrono::steady_clock::now();
+    auto ir_last_used = color_last_used;
+
+    std::cout << "Kinect ready on " << device_path << (ir_fd >= 0 ? " + " + ir_path : "")
+              << (on_demand ? " (on demand)" : " (always on)") << std::endl;
 
     while (!stop) {
-        if (!listener.waitForNewFrame(frames, 10 * 1000)) {
-            std::cerr << "Timeout waiting for frames" << std::endl;
-            continue;
+        bool streaming = run_color || run_ir;
+        if (on_demand) {
+            struct pollfd pfds[2] = {{fd, POLLPRI, 0}, {ir_fd, POLLPRI, 0}};
+            int n = poll(pfds, ir_fd >= 0 ? 2 : 1, streaming ? 0 : 500);
+            if (n > 0) {
+                if (pfds[0].revents & POLLPRI) drainUsage(fd, want_color);
+                if (ir_fd >= 0 && (pfds[1].revents & POLLPRI)) drainUsage(ir_fd, want_ir);
+            }
         }
 
-        libfreenect2::Frame *rgb = frames[libfreenect2::Frame::Color];
-        
-        // Convert BGRX to YUV420
-        convertBGRXtoYUV420((uint8_t*)rgb->data, yuv_buffer, 1920, 1080);
-        
-        // Write to V4L2 device
-        if (write(fd, yuv_buffer, yuv_size) < 0) {
-            std::cerr << "Failed to write to device" << std::endl;
+        // Decide what should be streaming. Keep each stream up for grace_s after
+        // its last reader leaves, so back-to-back uses (e.g. Howdy retries) are
+        // instant. Each stream has its own timer, so one can't keep the other up.
+        auto now = std::chrono::steady_clock::now();
+        if (want_color) color_last_used = now;
+        if (want_ir) ir_last_used = now;
+        const auto grace = std::chrono::seconds(grace_s);
+        bool need_color = want_color || (run_color && now - color_last_used < grace);
+        bool need_ir = want_ir || (run_ir && now - ir_last_used < grace);
+        if (need_color != run_color || need_ir != run_ir) {
+            if (streaming) dev->stop();
+            if (need_color || need_ir) {
+                if (!dev->startStreams(need_color, need_ir)) {
+                    std::cerr << "Failed to start streams!" << std::endl;
+                    break;
+                }
+                if (need_color && current_exposure != 0.0f) dev->setColorAutoExposure(current_exposure);
+            }
+            run_color = need_color;
+            run_ir = need_ir;
+            std::cout << "Streaming: color " << (run_color ? "on" : "off")
+                      << ", IR " << (run_ir ? "on" : "off") << std::endl;
+            streaming = run_color || run_ir;
         }
-        
-        listener.release(frames);
+        if (!streaming) continue;
+
+        bool got = false;
+        if (run_color && color_listener.hasNewFrame()) {
+            color_listener.waitForNewFrame(frames);
+            convertBGRXtoYUV420((uint8_t*)frames[libfreenect2::Frame::Color]->data, yuv.data(), 1920, 1080);
+            if (write(fd, yuv.data(), yuv.size()) < 0) std::cerr << "Failed to write to device" << std::endl;
+            color_listener.release(frames);
+            got = true;
+        }
+        if (run_ir && ir_listener.hasNewFrame()) {
+            ir_listener.waitForNewFrame(frames);
+            convertIRtoYUV420((const float*)frames[libfreenect2::Frame::Ir]->data, ir_yuv.data(), 512, 424);
+            if (write(ir_fd, ir_yuv.data(), ir_yuv.size()) < 0) std::cerr << "Failed to write to IR device" << std::endl;
+            ir_listener.release(frames);
+            got = true;
+        }
+        if (!got) usleep(2000);
 
         // About once a second: apply a changed exposure file.
         if (exposure_ctl && std::chrono::steady_clock::now() >= next_exposure_check) {
@@ -254,7 +355,7 @@ int main(int argc, char *argv[]) {
                 exposure_st = st;
                 float value;
                 if (readExposureFile(value)) {
-                    dev->setColorAutoExposure(value);
+                    if (run_color) dev->setColorAutoExposure(value);
                     current_exposure = value;
                     exposure_invalid_logged = false;
                     std::cout << "Exposure compensation set to " << value << std::endl;
@@ -266,11 +367,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    delete[] yuv_buffer;
-    dev->stop();
+    if (run_color || run_ir) dev->stop();
     dev->close();
     close(fd);
-    delete pipeline;
-
+    if (ir_fd >= 0) close(ir_fd);
+    // No `delete pipeline`: openDevice() took ownership and frees it.
     return 0;
 }
