@@ -48,7 +48,7 @@ kinect2v4l2 /dev/video10 /dev/video11   # colour, IR
 
 The IR image needs the depth pipeline, which runs on the GPU through OpenCL when libfreenect2 was built with it (otherwise on the CPU). The infrared image works in the dark, so it suits face recognition: point Howdy's `device_path` at the IR device.
 
-The Kinect is started only while an app is streaming from one of the devices, and only the streams that are in use (colour, IR or both). It stops 5 seconds after the last app leaves, so the Kinect sits idle the rest of the time. This needs v4l2loopback 0.12 or newer with `exclusive_caps=1`, for example:
+The Kinect is started only while an app is streaming from one of the devices, and only the streams that are in use (colour, IR or both). It stops 5 seconds after the last app leaves, so the Kinect sits idle the rest of the time. This needs v4l2loopback 0.13 or newer with `exclusive_caps=1`, for example:
 
 ```bash
 # /etc/modprobe.d/v4l2loopback.conf

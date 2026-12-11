@@ -152,7 +152,7 @@ static bool sameFileState(const struct stat& a, const struct stat& b) {
            a.st_size == b.st_size && a.st_ino == b.st_ino;
 }
 
-// v4l2loopback (>= 0.12) queues this private event on STREAMON/STREAMOFF of a
+// v4l2loopback (>= 0.13) queues this private event on STREAMON/STREAMOFF of a
 // capture client; count is 1 while at least one reader is streaming.
 #define V4L2_EVENT_PRI_CLIENT_USAGE (V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1)
 struct v4l2_event_client_usage { __u32 count; };
@@ -161,6 +161,9 @@ static bool subscribeUsage(int fd) {
     struct v4l2_event_subscription sub;
     memset(&sub, 0, sizeof(sub));
     sub.type = V4L2_EVENT_PRI_CLIENT_USAGE;
+    // Also queue the current count now, in case a reader is already
+    // streaming (e.g. after a service restart).
+    sub.flags = V4L2_EVENT_SUB_FL_SEND_INITIAL;
     return ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0;
 }
 
@@ -273,7 +276,8 @@ int main(int argc, char *argv[]) {
 
     bool want_color = !on_demand, want_ir = !on_demand && ir_fd >= 0;
     bool run_color = false, run_ir = false;   // what the Kinect is streaming
-    auto last_used = std::chrono::steady_clock::now();
+    auto color_last_used = std::chrono::steady_clock::now();
+    auto ir_last_used = color_last_used;
 
     std::cout << "Kinect ready on " << device_path << (ir_fd >= 0 ? " + " + ir_path : "")
               << (on_demand ? " (on demand)" : " (always on)") << std::endl;
@@ -289,13 +293,15 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Decide what should be streaming. Keep streams up for grace_s after
-        // the last reader leaves, so back-to-back uses (e.g. Howdy retries) are instant.
+        // Decide what should be streaming. Keep each stream up for grace_s after
+        // its last reader leaves, so back-to-back uses (e.g. Howdy retries) are
+        // instant. Each stream has its own timer, so one can't keep the other up.
         auto now = std::chrono::steady_clock::now();
-        if (want_color || want_ir) last_used = now;
-        bool idle_expired = now - last_used >= std::chrono::seconds(grace_s);
-        bool need_color = want_color || (run_color && !idle_expired);
-        bool need_ir = want_ir || (run_ir && !idle_expired);
+        if (want_color) color_last_used = now;
+        if (want_ir) ir_last_used = now;
+        const auto grace = std::chrono::seconds(grace_s);
+        bool need_color = want_color || (run_color && now - color_last_used < grace);
+        bool need_ir = want_ir || (run_ir && now - ir_last_used < grace);
         if (need_color != run_color || need_ir != run_ir) {
             if (streaming) dev->stop();
             if (need_color || need_ir) {
@@ -365,6 +371,6 @@ int main(int argc, char *argv[]) {
     dev->close();
     close(fd);
     if (ir_fd >= 0) close(ir_fd);
-    delete pipeline;
+    // No `delete pipeline`: openDevice() took ownership and frees it.
     return 0;
 }
